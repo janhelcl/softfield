@@ -22,8 +22,8 @@ put down along the way*.
 - **Gap list with escape bearings** — for each gap: where along the route it is,
   how short you are, and the compass bearing/distance to the nearest landable area.
 - **Altitude profile** with glide-reach envelope and gap bands (inline SVG).
-- **Data coverage warning** — how much of the corridor OpenStreetMap actually
-  covers, so you know when "no option" might mean "no data".
+- **Data coverage warning** — the share of airborne route samples with a
+  recognized OpenStreetMap classification, not coverage of the entire corridor.
 
 ## How it works
 
@@ -33,7 +33,7 @@ route (drawn / IGC)
   → ground elevation per sample      [Open-Meteo DTM ~90 m, fallback Open-Elevation]
   → landuse polygons in corridor     [OpenStreetMap via Overpass API]
   → classify polygons: landable / caution / hard / unknown
-  → rasterize to a ~10 m grid (equirectangular local frame)
+  → rasterize to an adaptive grid (equirectangular local frame)
   → two-pass chamfer distance transform → distance-to-nearest-landable per cell
   → per sample: AGL, glide reach (AGL × LD), margin = glide − distance
   → gaps = contiguous negative-margin stretches; requiredLD = max(distance/AGL)
@@ -46,8 +46,8 @@ cruising-AGL is assumed instead.
 
 ### Safety semantics (deliberately conservative)
 
-- **Unknown ground is treated as NOT landable.** Missing OSM data can only make
-  results worse-case, never falsely reassuring.
+- **Unknown ground is treated as NOT landable.** Missing or inaccurate OSM
+  features can still mask hazards or otherwise make results unreliable.
 - On overlapping polygons the **most restrictive class wins** (hard > caution > landable).
 - Coverage below 90% surfaces an explicit warning in the results.
 
@@ -73,8 +73,8 @@ runs the analysis immediately.
 1. **Get a route** — draw points on the map (double-click to finish), upload an
    `.igc` file from your flight recorder, or press *Demo route*.
 2. **Set your glide ratio** (5–15:1 slider; typical values: ~9–10:1 trim,
-   ~11:1 speed-bar, ~7–8:1 buggy/heavy). Dragging it re-analyzes instantly from
-   cached data — no refetch.
+  ~11:1 speed-bar, ~7–8:1 buggy/heavy). Changing it reuses cached data when
+  the previously fetched area is large enough; otherwise it fetches more.
 3. **Analyze** — fetches elevation + landuse for the corridor (a few seconds to
    a minute depending on route length), then renders everything.
 4. **Export JSON** if you want the numbers for your records.
@@ -101,20 +101,25 @@ browsers block it for client-side apps.
 - **Planning aid only. Not for navigation or safety-of-life use.**
 - OSM landuse coverage is patchy worldwide; low-coverage regions produce
   pessimistic results (flagged in the UI).
-- Large water bodies mapped as multipolygon *relations* are not fetched (way
-  queries only) — they show up as "no data". This is safe (water is never
-  landable) but lowers the coverage percentage near big lakes.
+- Closed ways and multipolygon relations are fetched; incomplete geometries
+  cannot be used. Other mapped hazards and incorrect or missing tags may be missed.
+- Grid resolution adapts to the bounding box and is shown with the results.
+  Small fields can fall between cell centers and be missed. The search is capped
+  at 15 km beyond the route bounding box, and distance is approximate.
 - Elevation is ~90 m DTM, not local terrain detail; ridge/valley AGL can be off
   by tens of meters.
 - Glide reach is straight-line and ignores wind, thermals, sink, and terrain
-  shielding. A "gap" is a *data* statement, not a flight prediction.
+  shielding. It does not assess field slope, obstacles or actual suitability.
+  IGC pressure altitude and terrain elevation can use different vertical references.
+  A "gap" is a *data* statement, not a flight prediction.
 - Public API rate limits apply (notably Open-Meteo: 600 elevation points/min);
   very long routes may hit backoff, which the client handles by waiting.
 
 ## Development
 
 ```sh
-node test/unit.test.mjs        # 18 unit tests for the pure logic (geo, IGC, classify, grid, analyze)
+node test/unit.test.mjs        # unit tests for the pure logic (geo, IGC, classify, grid, analyze)
+node test/overpass.test.mjs    # mocked Overpass geometry handling
 node test/scan-collisions.mjs  # verifies module concatenation safety for build.mjs
 node test/repro-pipeline.mjs   # runs the full fetch→analyze pipeline in Node (needs network)
 node build.mjs                 # rebuild dist/softfield.html

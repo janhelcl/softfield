@@ -1,5 +1,6 @@
 // Fetches landuse/landcover polygons around a bbox from the Overpass API.
 // Browser-only (uses fetch + AbortController).
+import { pointInRing } from './geo.js';
 
 // Tried in order; mirrors come and go, and some networks get 406 from overpass-api.de.
 const ENDPOINTS = [
@@ -48,7 +49,34 @@ way["natural"~"${NATURAL_RE}"](${bb});
 way["leisure"~"${LEISURE_RE}"](${bb});
 way["waterway"="riverbank"](${bb});
 way["aerodrome"](${bb});
+relation["type"="multipolygon"]["landuse"](${bb});
+relation["type"="multipolygon"]["natural"~"${NATURAL_RE}"](${bb});
+relation["type"="multipolygon"]["leisure"~"${LEISURE_RE}"](${bb});
+relation["type"="multipolygon"]["waterway"="riverbank"](${bb});
+relation["type"="multipolygon"]["aerodrome"](${bb});
 );out geom;`;
+}
+
+const samePoint = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
+
+// Join relation member ways at their endpoints. Discard incomplete rings.
+function relationRings(members, role) {
+  const parts = members.filter((m) => m.type === 'way' && (m.role || 'outer') === role && m.geometry?.length >= 2)
+    .map((m) => m.geometry.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)));
+  const rings = [];
+  while (parts.length) {
+    const ring = parts.pop();
+    while (ring.length >= 2 && !samePoint(ring[0], ring[ring.length - 1])) {
+      const i = parts.findIndex((p) => samePoint(ring[ring.length - 1], p[0]) || samePoint(ring[ring.length - 1], p[p.length - 1]));
+      if (i < 0) break;
+      const next = parts.splice(i, 1)[0];
+      if (!samePoint(ring[ring.length - 1], next[0])) next.reverse();
+      ring.push(...next.slice(1));
+    }
+    if (ring.length < 4 || !samePoint(ring[0], ring[ring.length - 1])) return null;
+    rings.push(ring.map((p) => [p.lat, p.lon]));
+  }
+  return rings;
 }
 
 async function queryOverpass(endpoint, query, outerSignal) {
@@ -96,8 +124,9 @@ export async function fetchLanduse(bbox, { onProgress, signal } = {}) {
       // Continue with remaining cells; partial data is still useful.
     } else {
       for (const el of data.elements || []) {
-        if (el.type !== 'way' || !el.geometry || el.geometry.length < 4) continue;
-        if (!waysById.has(el.id)) waysById.set(el.id, el);
+        if (el.type !== 'way' && el.type !== 'relation') continue;
+        const key = `${el.type}/${el.id}`;
+        if (!waysById.has(key)) waysById.set(key, el);
       }
     }
     done++;
@@ -106,11 +135,21 @@ export async function fetchLanduse(bbox, { onProgress, signal } = {}) {
 
   const polygons = [];
   for (const el of waysById.values()) {
+    if (el.type === 'relation') {
+      const outers = relationRings(el.members || [], 'outer');
+      const inners = relationRings(el.members || [], 'inner');
+      if (!outers || !inners) continue;
+      for (const ring of outers) {
+        const holes = inners.filter((hole) => pointInRing(hole[0][0], hole[0][1], ring));
+        polygons.push({ id: `relation/${el.id}`, tags: el.tags || {}, ring, holes });
+      }
+      continue;
+    }
     // `out geom` can yield geometry:null or sparse point lists for relation members.
     const ring = (el.geometry || []).filter(
       (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)
     );
-    if (ring.length < 4) continue;
+    if (ring.length < 4 || !samePoint(ring[0], ring[ring.length - 1])) continue;
     polygons.push({ id: el.id, tags: el.tags || {}, ring: ring.map((p) => [p.lat, p.lon]) });
   }
   return { polygons, coarse, failures, queries: cells.length };

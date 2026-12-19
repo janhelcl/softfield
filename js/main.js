@@ -33,6 +33,8 @@ const state = {
   // cached fetch results (so the glide slider doesn't re-fetch)
   groundElev: null,
   polygons: null,
+  polygonCorridor: null,
+  fetchWarning: '',
   result: null,
   abort: null,
 };
@@ -110,6 +112,8 @@ function clearAll() {
   state.track = null;
   state.groundElev = null;
   state.polygons = null;
+  state.polygonCorridor = null;
+  state.fetchWarning = '';
   state.result = null;
   state.layers.landuse.clearLayers();
   state.layers.route.clearLayers();
@@ -139,6 +143,8 @@ function setTrackFromVertices(verts, mode) {
   state.track = resample(verts, 250);
   state.groundElev = null;
   state.polygons = null;
+  state.polygonCorridor = null;
+  state.fetchWarning = '';
   state.result = null;
   state.layers.landuse.clearLayers();
   state.layers.route.clearLayers();
@@ -173,6 +179,8 @@ async function onIgcFile(ev) {
     state.track = buildTrack(igc.fixes, 250);
     state.groundElev = null;
     state.polygons = null;
+    state.polygonCorridor = null;
+    state.fetchWarning = '';
     state.result = null;
     state.layers.landuse.clearLayers();
     state.layers.route.clearLayers();
@@ -199,15 +207,6 @@ function getConstantAgl() {
   return Number.isFinite(v) && v > 0 ? v : 600;
 }
 
-function estimateMaxAgl() {
-  if (state.mode === 'igc' && state.igc) {
-    const s = state.igc.stats;
-    // AGL can't exceed the altitude spread plus a generous launch-height margin.
-    return Math.max(100, s.maxPressAlt - s.minPressAlt + 400);
-  }
-  return getConstantAgl();
-}
-
 async function runAnalysis(cachedOnly) {
   if (!state.track || state.track.length < 2) return;
   const ld = parseFloat($('ldSlider').value) || 10;
@@ -217,16 +216,14 @@ async function runAnalysis(cachedOnly) {
   state.abort = new AbortController();
   $('cancelBtn').hidden = false;
   $('analyzeBtn').disabled = true;
+  $('ldSlider').disabled = true;
 
   try {
     let groundElev = state.groundElev;
     let polygons = state.polygons;
+    if (!cachedOnly && state.fetchWarning) polygons = null;
 
-    if (!cachedOnly || !groundElev || !polygons) {
-      const maxAgl = estimateMaxAgl();
-      const padM = Math.min(15_000, Math.max(2_000, maxAgl * ld + 1_500));
-      const corridor = padBbox(bboxOf(state.track), padM);
-
+    {
       if (!groundElev) {
         setProgress(0, 'Fetching ground elevations…');
         groundElev = await fetchElevations(state.track, {
@@ -234,6 +231,13 @@ async function runAnalysis(cachedOnly) {
           onProgress: (f) => setProgress(f * 0.5, `Fetching ground elevations… ${Math.round(f * 100)}%`),
         });
       }
+      const maxAgl = state.mode === 'igc'
+        ? Math.max(...state.track.map((p, i) => p.alt - groundElev[i]))
+        : constantAgl;
+      const padM = Math.min(15_000, Math.max(2_000, maxAgl * ld + 1_500));
+      const corridor = padBbox(bboxOf(state.track), padM);
+      const old = state.polygonCorridor;
+      if (!old || old.south > corridor.south || old.north < corridor.north || old.west > corridor.west || old.east < corridor.east) polygons = null;
       if (!polygons) {
         setProgress(0.5, 'Fetching landuse data (OpenStreetMap)…');
         const res = await fetchLanduse(corridor, {
@@ -242,9 +246,8 @@ async function runAnalysis(cachedOnly) {
             setProgress(0.5 + f * 0.45, `Fetching landuse data… ${Math.round(f * 100)}%${info?.coarse ? ' (coarse cells)' : ''}`),
         });
         polygons = res.polygons;
-        if (res.failures > 0) {
-          setStatus(`Warning: ${res.failures} of ${res.queries} landuse queries failed — results are partial.`, true);
-        }
+        state.polygonCorridor = corridor;
+        state.fetchWarning = res.failures > 0 ? ` Warning: ${res.failures} of ${res.queries} landuse queries failed; results are partial.` : '';
       }
       state.groundElev = groundElev;
       state.polygons = polygons;
@@ -269,7 +272,7 @@ async function runAnalysis(cachedOnly) {
     renderGaps(state.layers.gaps, result.gaps);
     renderResults(result);
     setProgress(null);
-    setStatus(`Analysis done at glide ratio ${ld}:1.`);
+    setStatus(`Analysis done at glide ratio ${ld}:1.${state.fetchWarning}`, !!state.fetchWarning);
   } catch (err) {
     if (err.name === 'AbortError') {
       setStatus('Analysis cancelled.');
@@ -279,6 +282,7 @@ async function runAnalysis(cachedOnly) {
   } finally {
     state.abort = null;
     $('cancelBtn').hidden = true;
+    $('ldSlider').disabled = false;
     updateAnalyzeButton();
   }
 }
@@ -293,7 +297,7 @@ function renderResults(result) {
     reqEl.textContent = 'No landing option found anywhere in the corridor';
     reqEl.className = 'metric warn';
   } else if (req <= result.ld) {
-    reqEl.textContent = `Survivable at your glide ratio (${req.toFixed(1)}:1 needed, ${result.ld}:1 set)`;
+    reqEl.textContent = `No sampled gaps at ${result.ld}:1 (${req.toFixed(1)}:1 estimated)`;
     reqEl.className = 'metric ok';
   } else {
     reqEl.textContent = `Needs ≥ ${req.toFixed(1)}:1 — your ${result.ld}:1 setting is not enough`;
@@ -305,12 +309,13 @@ function renderResults(result) {
     ? `${result.gaps.length} gap${result.gaps.length > 1 ? 's' : ''} · ${fmtKm(result.gapM)}`
     : 'none';
   $('statCoverage').textContent = `${Math.round(result.coverage * 100)}%`;
+  $('gridNote').textContent = `Grid cell size: ${result.grid.cell} m. Small fields may be missed. Search extends at most 15 km beyond the route bounding box.`;
 
   const coverNote = $('coverNote');
   if (result.coverage < 0.9) {
     coverNote.hidden = false;
     coverNote.textContent =
-      `Only ${Math.round(result.coverage * 100)}% of the corridor has OpenStreetMap landuse data. ` +
+      `Only ${Math.round(result.coverage * 100)}% of airborne route samples have classified OpenStreetMap data. ` +
       'Areas without data are conservatively treated as NOT landable — real options may exist.';
   } else {
     coverNote.hidden = true;
@@ -321,7 +326,7 @@ function renderResults(result) {
   list.innerHTML = '';
   if (result.gaps.length === 0) {
     const li = document.createElement('li');
-    li.textContent = 'Every point of the route has a landable area within glide reach.';
+      li.textContent = 'No gaps found among airborne route samples.';
     list.appendChild(li);
   } else {
     for (const g of result.gaps) {

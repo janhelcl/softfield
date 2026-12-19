@@ -43,7 +43,7 @@
         <div class="setting">
           <label for="ldSlider">Glide ratio: <strong><span id="ldValue">10.0</span>:1</strong></label>
           <input type="range" id="ldSlider" min="5" max="15" step="0.5" value="10" />
-          <p class="hint">Typical: ~9–10:1 at trim, ~11:1 speed-bar glide, ~7–8:1 when buggy or heavy. Drag to re-analyze instantly (no refetch).</p>
+          <p class="hint">Typical: ~9–10:1 at trim. Changing the ratio recalculates the result and may fetch more map data.</p>
         </div>
         <div class="setting" id="aglRow" hidden>
           <label for="aglInput">Cruising AGL (m):</label>
@@ -67,9 +67,10 @@
         <div class="stats">
           <div><span class="stat-num" id="statOption">—</span><span class="stat-label">of route has a landing option in reach</span></div>
           <div><span class="stat-num" id="statGap">—</span><span class="stat-label">gaps with nowhere to land</span></div>
-          <div><span class="stat-num" id="statCoverage">—</span><span class="stat-label">corridor covered by OSM data</span></div>
+          <div><span class="stat-num" id="statCoverage">—</span><span class="stat-label">airborne route samples with classified OSM data</span></div>
         </div>
         <p id="coverNote" class="hint warn-note" hidden></p>
+        <p id="gridNote" class="hint"></p>
         <div id="profile"></div>
         <h3>Landing gaps</h3>
         <ul id="gapList" class="gap-list"></ul>
@@ -96,7 +97,7 @@
       <footer class="credits">
         <p>Data: © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors
         (via Overpass API) · elevation: Open-Meteo DTM ~90 m (fallback Open-Elevation) · map tiles: OSM.</p>
-        <p>SoftField is an independent planning aid, not a flight instrument. Unknown ground is treated as not landable.</p>
+        <p>Planning aid only. Wind, obstacles, slope, terrain shielding, and actual field suitability are not modeled. Unknown ground is treated as not landable; mapped fields are not verified.</p>
       </footer>
     </aside>
 

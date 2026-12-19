@@ -1014,7 +1014,7 @@ button.big {
         <div class="setting">
           <label for="ldSlider">Glide ratio: <strong><span id="ldValue">10.0</span>:1</strong></label>
           <input type="range" id="ldSlider" min="5" max="15" step="0.5" value="10" />
-          <p class="hint">Typical: ~9–10:1 at trim, ~11:1 speed-bar glide, ~7–8:1 when buggy or heavy. Drag to re-analyze instantly (no refetch).</p>
+          <p class="hint">Typical: ~9–10:1 at trim. Changing the ratio recalculates the result and may fetch more map data.</p>
         </div>
         <div class="setting" id="aglRow" hidden>
           <label for="aglInput">Cruising AGL (m):</label>
@@ -1038,9 +1038,10 @@ button.big {
         <div class="stats">
           <div><span class="stat-num" id="statOption">—</span><span class="stat-label">of route has a landing option in reach</span></div>
           <div><span class="stat-num" id="statGap">—</span><span class="stat-label">gaps with nowhere to land</span></div>
-          <div><span class="stat-num" id="statCoverage">—</span><span class="stat-label">corridor covered by OSM data</span></div>
+          <div><span class="stat-num" id="statCoverage">—</span><span class="stat-label">airborne route samples with classified OSM data</span></div>
         </div>
         <p id="coverNote" class="hint warn-note" hidden></p>
+        <p id="gridNote" class="hint"></p>
         <div id="profile"></div>
         <h3>Landing gaps</h3>
         <ul id="gapList" class="gap-list"></ul>
@@ -1067,7 +1068,7 @@ button.big {
       <footer class="credits">
         <p>Data: © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors
         (via Overpass API) · elevation: Open-Meteo DTM ~90 m (fallback Open-Elevation) · map tiles: OSM.</p>
-        <p>SoftField is an independent planning aid, not a flight instrument. Unknown ground is treated as not landable.</p>
+        <p>Planning aid only. Wind, obstacles, slope, terrain shielding, and actual field suitability are not modeled. Unknown ground is treated as not landable; mapped fields are not verified.</p>
       </footer>
     </aside>
 
@@ -1363,7 +1364,7 @@ function classifyGrid(grid, polygons) {
       const lat = grid.lat0 - ((r + 0.5) * grid.cell) / M_PER_DEG_LAT;
       for (let c = c0; c <= c1; c++) {
         const lon = grid.lon0 + ((c + 0.5) * grid.cell) / (M_PER_DEG_LAT * Math.cos(lat * DEG));
-        if (pointInRing(lat, lon, ring)) {
+        if (pointInRing(lat, lon, ring) && !(poly.holes || []).some((hole) => pointInRing(lat, lon, hole))) {
           const idx = r * grid.cols + c;
           if (rank > map[idx]) map[idx] = rank;
         }
@@ -1421,38 +1422,19 @@ function distanceToLandable(map, grid) {
   return dist;
 }
 
-// Ray-march from a point to find the nearest landable cell (for gap reporting).
+// Find the nearest landable cell center for gap reporting.
 // Returns {bearing, dist, lat, lon} or null.
 function nearestLandable(map, grid, from, maxDistM) {
-  const dirs = 36;
-  const step = Math.max(grid.cell * 0.6, 25);
-  for (let k = 0; k < dirs; k++) {
-    const brg = (k * 360) / dirs;
-    for (let d = step; d <= maxDistM; d += step) {
-      // Inline destination via local math to avoid circular imports.
-      const dr = d / 6371008.8;
-      const br = brg * DEG;
-      const lat1 = from.lat * DEG;
-      const lon1 = from.lon * DEG;
-      const lat2 = Math.asin(
-        Math.sin(lat1) * Math.cos(dr) + Math.cos(lat1) * Math.sin(dr) * Math.cos(br)
-      );
-      const lon2 =
-        lon1 +
-        Math.atan2(
-          Math.sin(br) * Math.sin(dr) * Math.cos(lat1),
-          Math.cos(dr) - Math.sin(lat1) * Math.sin(lat2)
-        );
-      const lat = lat2 / DEG;
-      const lon = ((lon2 / DEG) + 540) % 360 - 180;
-      const idx = cellOf(grid, lat, lon);
-      if (idx >= 0 && map[idx] === CLASS.LANDABLE) {
-        return { bearing: brg, dist: d, lat, lon };
-      }
-      if (idx < 0 && d > maxDistM * 0.5) break; // left the corridor
+  let best = null;
+  for (let idx = 0; idx < map.length; idx++) {
+    if (map[idx] !== CLASS.LANDABLE) continue;
+    const point = cellCenter(grid, idx);
+    const dist = haversine(from, point);
+    if (dist <= maxDistM && (!best || dist < best.dist)) {
+      best = { ...point, dist, bearing: bearing(from, point) };
     }
   }
-  return null;
+  return best;
 }
 
 // ---- igc.js ----
@@ -1637,7 +1619,34 @@ way["natural"~"${NATURAL_RE}"](${bb});
 way["leisure"~"${LEISURE_RE}"](${bb});
 way["waterway"="riverbank"](${bb});
 way["aerodrome"](${bb});
+relation["type"="multipolygon"]["landuse"](${bb});
+relation["type"="multipolygon"]["natural"~"${NATURAL_RE}"](${bb});
+relation["type"="multipolygon"]["leisure"~"${LEISURE_RE}"](${bb});
+relation["type"="multipolygon"]["waterway"="riverbank"](${bb});
+relation["type"="multipolygon"]["aerodrome"](${bb});
 );out geom;`;
+}
+
+const samePoint = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
+
+// Join relation member ways at their endpoints. Discard incomplete rings.
+function relationRings(members, role) {
+  const parts = members.filter((m) => m.type === 'way' && (m.role || 'outer') === role && m.geometry?.length >= 2)
+    .map((m) => m.geometry.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)));
+  const rings = [];
+  while (parts.length) {
+    const ring = parts.pop();
+    while (ring.length >= 2 && !samePoint(ring[0], ring[ring.length - 1])) {
+      const i = parts.findIndex((p) => samePoint(ring[ring.length - 1], p[0]) || samePoint(ring[ring.length - 1], p[p.length - 1]));
+      if (i < 0) break;
+      const next = parts.splice(i, 1)[0];
+      if (!samePoint(ring[ring.length - 1], next[0])) next.reverse();
+      ring.push(...next.slice(1));
+    }
+    if (ring.length < 4 || !samePoint(ring[0], ring[ring.length - 1])) return null;
+    rings.push(ring.map((p) => [p.lat, p.lon]));
+  }
+  return rings;
 }
 
 async function queryOverpass(endpoint, query, outerSignal) {
@@ -1685,8 +1694,9 @@ async function fetchLanduse(bbox, { onProgress, signal } = {}) {
       // Continue with remaining cells; partial data is still useful.
     } else {
       for (const el of data.elements || []) {
-        if (el.type !== 'way' || !el.geometry || el.geometry.length < 4) continue;
-        if (!waysById.has(el.id)) waysById.set(el.id, el);
+        if (el.type !== 'way' && el.type !== 'relation') continue;
+        const key = `${el.type}/${el.id}`;
+        if (!waysById.has(key)) waysById.set(key, el);
       }
     }
     done++;
@@ -1695,11 +1705,21 @@ async function fetchLanduse(bbox, { onProgress, signal } = {}) {
 
   const polygons = [];
   for (const el of waysById.values()) {
+    if (el.type === 'relation') {
+      const outers = relationRings(el.members || [], 'outer');
+      const inners = relationRings(el.members || [], 'inner');
+      if (!outers || !inners) continue;
+      for (const ring of outers) {
+        const holes = inners.filter((hole) => pointInRing(hole[0][0], hole[0][1], ring));
+        polygons.push({ id: `relation/${el.id}`, tags: el.tags || {}, ring, holes });
+      }
+      continue;
+    }
     // `out geom` can yield geometry:null or sparse point lists for relation members.
     const ring = (el.geometry || []).filter(
       (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)
     );
-    if (ring.length < 4) continue;
+    if (ring.length < 4 || !samePoint(ring[0], ring[ring.length - 1])) continue;
     polygons.push({ id: el.id, tags: el.tags || {}, ring: ring.map((p) => [p.lat, p.lon]) });
   }
   return { polygons, coarse, failures, queries: cells.length };
@@ -1813,7 +1833,6 @@ async function fetchElevations(points, { onProgress, signal } = {}) {
 
 
 const MIN_AGL_FOR_ANALYSIS = 30; // m — below this we're effectively on the ground
-const MIN_AGL_FOR_REQUIRED_LD = 60; // m — avoid divide-by-noise at the edges
 
 function analyzeRoute({ route, polygons, groundElev, altitudes, ld, constantAgl = null }) {
   // route: [{lat, lon, d}] already resampled; arrays aligned with route.
@@ -1881,8 +1900,8 @@ function analyzeRoute({ route, polygons, groundElev, altitudes, ld, constantAgl 
   let requiredLD = 0;
   let anyFinite = false;
   for (const s of samples) {
-    if (s.onGround || s.agl < MIN_AGL_FOR_REQUIRED_LD) continue;
-    if (!Number.isFinite(s.dToLand)) continue;
+    if (s.onGround) continue;
+    if (!Number.isFinite(s.dToLand)) { requiredLD = Infinity; break; }
     anyFinite = true;
     const need = s.dToLand / s.agl;
     if (need > requiredLD) requiredLD = need;
@@ -1983,7 +2002,7 @@ function renderLanduse(group, polygons) {
     const ring = poly.ring.map(([lat, lon]) => [lat, lon]);
     if (ring.length < 3) continue;
     ring.push(ring[0]);
-    L.polygon(ring, {
+    L.polygon([ring, ...(poly.holes || [])], {
       color: CLASS_COLOR[cls],
       weight: 0.5,
       fillColor: CLASS_COLOR[cls],
@@ -2196,6 +2215,8 @@ const state = {
   // cached fetch results (so the glide slider doesn't re-fetch)
   groundElev: null,
   polygons: null,
+  polygonCorridor: null,
+  fetchWarning: '',
   result: null,
   abort: null,
 };
@@ -2273,6 +2294,8 @@ function clearAll() {
   state.track = null;
   state.groundElev = null;
   state.polygons = null;
+  state.polygonCorridor = null;
+  state.fetchWarning = '';
   state.result = null;
   state.layers.landuse.clearLayers();
   state.layers.route.clearLayers();
@@ -2302,6 +2325,8 @@ function setTrackFromVertices(verts, mode) {
   state.track = resample(verts, 250);
   state.groundElev = null;
   state.polygons = null;
+  state.polygonCorridor = null;
+  state.fetchWarning = '';
   state.result = null;
   state.layers.landuse.clearLayers();
   state.layers.route.clearLayers();
@@ -2336,6 +2361,8 @@ async function onIgcFile(ev) {
     state.track = buildTrack(igc.fixes, 250);
     state.groundElev = null;
     state.polygons = null;
+    state.polygonCorridor = null;
+    state.fetchWarning = '';
     state.result = null;
     state.layers.landuse.clearLayers();
     state.layers.route.clearLayers();
@@ -2362,15 +2389,6 @@ function getConstantAgl() {
   return Number.isFinite(v) && v > 0 ? v : 600;
 }
 
-function estimateMaxAgl() {
-  if (state.mode === 'igc' && state.igc) {
-    const s = state.igc.stats;
-    // AGL can't exceed the altitude spread plus a generous launch-height margin.
-    return Math.max(100, s.maxPressAlt - s.minPressAlt + 400);
-  }
-  return getConstantAgl();
-}
-
 async function runAnalysis(cachedOnly) {
   if (!state.track || state.track.length < 2) return;
   const ld = parseFloat($('ldSlider').value) || 10;
@@ -2380,16 +2398,14 @@ async function runAnalysis(cachedOnly) {
   state.abort = new AbortController();
   $('cancelBtn').hidden = false;
   $('analyzeBtn').disabled = true;
+  $('ldSlider').disabled = true;
 
   try {
     let groundElev = state.groundElev;
     let polygons = state.polygons;
+    if (!cachedOnly && state.fetchWarning) polygons = null;
 
-    if (!cachedOnly || !groundElev || !polygons) {
-      const maxAgl = estimateMaxAgl();
-      const padM = Math.min(15_000, Math.max(2_000, maxAgl * ld + 1_500));
-      const corridor = padBbox(bboxOf(state.track), padM);
-
+    {
       if (!groundElev) {
         setProgress(0, 'Fetching ground elevations…');
         groundElev = await fetchElevations(state.track, {
@@ -2397,6 +2413,13 @@ async function runAnalysis(cachedOnly) {
           onProgress: (f) => setProgress(f * 0.5, `Fetching ground elevations… ${Math.round(f * 100)}%`),
         });
       }
+      const maxAgl = state.mode === 'igc'
+        ? Math.max(...state.track.map((p, i) => p.alt - groundElev[i]))
+        : constantAgl;
+      const padM = Math.min(15_000, Math.max(2_000, maxAgl * ld + 1_500));
+      const corridor = padBbox(bboxOf(state.track), padM);
+      const old = state.polygonCorridor;
+      if (!old || old.south > corridor.south || old.north < corridor.north || old.west > corridor.west || old.east < corridor.east) polygons = null;
       if (!polygons) {
         setProgress(0.5, 'Fetching landuse data (OpenStreetMap)…');
         const res = await fetchLanduse(corridor, {
@@ -2405,9 +2428,8 @@ async function runAnalysis(cachedOnly) {
             setProgress(0.5 + f * 0.45, `Fetching landuse data… ${Math.round(f * 100)}%${info?.coarse ? ' (coarse cells)' : ''}`),
         });
         polygons = res.polygons;
-        if (res.failures > 0) {
-          setStatus(`Warning: ${res.failures} of ${res.queries} landuse queries failed — results are partial.`, true);
-        }
+        state.polygonCorridor = corridor;
+        state.fetchWarning = res.failures > 0 ? ` Warning: ${res.failures} of ${res.queries} landuse queries failed; results are partial.` : '';
       }
       state.groundElev = groundElev;
       state.polygons = polygons;
@@ -2432,7 +2454,7 @@ async function runAnalysis(cachedOnly) {
     renderGaps(state.layers.gaps, result.gaps);
     renderResults(result);
     setProgress(null);
-    setStatus(`Analysis done at glide ratio ${ld}:1.`);
+    setStatus(`Analysis done at glide ratio ${ld}:1.${state.fetchWarning}`, !!state.fetchWarning);
   } catch (err) {
     if (err.name === 'AbortError') {
       setStatus('Analysis cancelled.');
@@ -2442,6 +2464,7 @@ async function runAnalysis(cachedOnly) {
   } finally {
     state.abort = null;
     $('cancelBtn').hidden = true;
+    $('ldSlider').disabled = false;
     updateAnalyzeButton();
   }
 }
@@ -2456,7 +2479,7 @@ function renderResults(result) {
     reqEl.textContent = 'No landing option found anywhere in the corridor';
     reqEl.className = 'metric warn';
   } else if (req <= result.ld) {
-    reqEl.textContent = `Survivable at your glide ratio (${req.toFixed(1)}:1 needed, ${result.ld}:1 set)`;
+    reqEl.textContent = `No sampled gaps at ${result.ld}:1 (${req.toFixed(1)}:1 estimated)`;
     reqEl.className = 'metric ok';
   } else {
     reqEl.textContent = `Needs ≥ ${req.toFixed(1)}:1 — your ${result.ld}:1 setting is not enough`;
@@ -2468,12 +2491,13 @@ function renderResults(result) {
     ? `${result.gaps.length} gap${result.gaps.length > 1 ? 's' : ''} · ${fmtKm(result.gapM)}`
     : 'none';
   $('statCoverage').textContent = `${Math.round(result.coverage * 100)}%`;
+  $('gridNote').textContent = `Grid cell size: ${result.grid.cell} m. Small fields may be missed. Search extends at most 15 km beyond the route bounding box.`;
 
   const coverNote = $('coverNote');
   if (result.coverage < 0.9) {
     coverNote.hidden = false;
     coverNote.textContent =
-      `Only ${Math.round(result.coverage * 100)}% of the corridor has OpenStreetMap landuse data. ` +
+      `Only ${Math.round(result.coverage * 100)}% of airborne route samples have classified OpenStreetMap data. ` +
       'Areas without data are conservatively treated as NOT landable — real options may exist.';
   } else {
     coverNote.hidden = true;
@@ -2484,7 +2508,7 @@ function renderResults(result) {
   list.innerHTML = '';
   if (result.gaps.length === 0) {
     const li = document.createElement('li');
-    li.textContent = 'Every point of the route has a landable area within glide reach.';
+      li.textContent = 'No gaps found among airborne route samples.';
     list.appendChild(li);
   } else {
     for (const g of result.gaps) {

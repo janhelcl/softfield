@@ -5,7 +5,7 @@
 // distance transform then gives, for every cell, the straight-line distance
 // to the nearest LANDABLE cell — that single number drives the whole analysis.
 
-import { DEG, M_PER_DEG_LAT, pointInRing, bboxOf, bboxIntersects } from './geo.js';
+import { DEG, M_PER_DEG_LAT, pointInRing, bboxOf, bboxIntersects, haversine, bearing } from './geo.js';
 import { classifyWay, CLASS, RANK } from './classify.js';
 
 export function buildGrid(bbox, targetCellsPerAxis = 420) {
@@ -57,7 +57,7 @@ export function classifyGrid(grid, polygons) {
       const lat = grid.lat0 - ((r + 0.5) * grid.cell) / M_PER_DEG_LAT;
       for (let c = c0; c <= c1; c++) {
         const lon = grid.lon0 + ((c + 0.5) * grid.cell) / (M_PER_DEG_LAT * Math.cos(lat * DEG));
-        if (pointInRing(lat, lon, ring)) {
+        if (pointInRing(lat, lon, ring) && !(poly.holes || []).some((hole) => pointInRing(lat, lon, hole))) {
           const idx = r * grid.cols + c;
           if (rank > map[idx]) map[idx] = rank;
         }
@@ -115,36 +115,17 @@ export function distanceToLandable(map, grid) {
   return dist;
 }
 
-// Ray-march from a point to find the nearest landable cell (for gap reporting).
+// Find the nearest landable cell center for gap reporting.
 // Returns {bearing, dist, lat, lon} or null.
 export function nearestLandable(map, grid, from, maxDistM) {
-  const dirs = 36;
-  const step = Math.max(grid.cell * 0.6, 25);
-  for (let k = 0; k < dirs; k++) {
-    const brg = (k * 360) / dirs;
-    for (let d = step; d <= maxDistM; d += step) {
-      // Inline destination via local math to avoid circular imports.
-      const dr = d / 6371008.8;
-      const br = brg * DEG;
-      const lat1 = from.lat * DEG;
-      const lon1 = from.lon * DEG;
-      const lat2 = Math.asin(
-        Math.sin(lat1) * Math.cos(dr) + Math.cos(lat1) * Math.sin(dr) * Math.cos(br)
-      );
-      const lon2 =
-        lon1 +
-        Math.atan2(
-          Math.sin(br) * Math.sin(dr) * Math.cos(lat1),
-          Math.cos(dr) - Math.sin(lat1) * Math.sin(lat2)
-        );
-      const lat = lat2 / DEG;
-      const lon = ((lon2 / DEG) + 540) % 360 - 180;
-      const idx = cellOf(grid, lat, lon);
-      if (idx >= 0 && map[idx] === CLASS.LANDABLE) {
-        return { bearing: brg, dist: d, lat, lon };
-      }
-      if (idx < 0 && d > maxDistM * 0.5) break; // left the corridor
+  let best = null;
+  for (let idx = 0; idx < map.length; idx++) {
+    if (map[idx] !== CLASS.LANDABLE) continue;
+    const point = cellCenter(grid, idx);
+    const dist = haversine(from, point);
+    if (dist <= maxDistM && (!best || dist < best.dist)) {
+      best = { ...point, dist, bearing: bearing(from, point) };
     }
   }
-  return null;
+  return best;
 }

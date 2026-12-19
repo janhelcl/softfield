@@ -23,7 +23,7 @@ export function renderLanduse(group, polygons) {
     const ring = poly.ring.map(([lat, lon]) => [lat, lon]);
     if (ring.length < 3) continue;
     ring.push(ring[0]);
-    L.polygon(ring, {
+    L.polygon([ring, ...(poly.holes || [])], {
       color: CLASS_COLOR[cls],
       weight: 0.5,
       fillColor: CLASS_COLOR[cls],

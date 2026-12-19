@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { haversine, resample, pointInRing, bboxOf, padBbox, compass, destination, bearing } from '../js/geo.js';
 import { parseIGC, buildTrack } from '../js/igc.js';
 import { classifyWay, RANK, CLASS } from '../js/classify.js';
-import { buildGrid, classifyGrid, distanceToLandable, cellOf, cellCenter } from '../js/grid.js';
+import { buildGrid, classifyGrid, distanceToLandable, cellOf, cellCenter, nearestLandable } from '../js/grid.js';
 import { analyzeRoute } from '../js/analyze.js';
 
 let passed = 0;
@@ -226,6 +226,27 @@ test('classifyGrid marks polygon cells; distanceToLandable is sane', () => {
 
 console.log('analyze.js');
 
+test('nearest landable chooses the closest cell, not the first direction', () => {
+  const grid = smallGrid();
+  const from = { lat: 46.4, lon: 6.32 };
+  const map = new Uint8Array(grid.rows * grid.cols);
+  const north = cellOf(grid, 46.41, 6.32);
+  const east = cellOf(grid, 46.4, 6.325);
+  map[north] = map[east] = CLASS.LANDABLE;
+  const nearest = nearestLandable(map, grid, from, 5000);
+  assert.ok(nearest.bearing > 45 && nearest.bearing < 135);
+  assert.ok(nearest.dist < 500);
+});
+
+test('polygon holes remain unclassified', () => {
+  const grid = smallGrid();
+  const ring = [[46.39, 6.30], [46.39, 6.34], [46.41, 6.34], [46.41, 6.30]];
+  const hole = [[46.399, 6.319], [46.399, 6.321], [46.401, 6.321], [46.401, 6.319]];
+  const map = classifyGrid(grid, [{ tags: { landuse: 'meadow' }, ring, holes: [hole] }]);
+  assert.equal(map[cellOf(grid, 46.4, 6.32)], CLASS.UNKNOWN);
+  assert.equal(map[cellOf(grid, 46.395, 6.31)], CLASS.LANDABLE);
+});
+
 test('analyzeRoute: constant-AGL route with one field → gaps at the ends, requiredLD sane', () => {
   // ~20 km east-west route at 46.4°N
   const start = { lat: 46.4, lon: 6.22 };
@@ -282,6 +303,14 @@ test('analyzeRoute: IGC-style altitude profile marks ground contact', () => {
   const onGround = result.samples.filter((s) => s.onGround);
   assert.ok(onGround.length >= 2, 'takeoff and landing should be on-ground');
   assert.equal(result.requiredLD, Infinity, 'no landable data → infinite requirement');
+});
+
+test('required glide includes airborne samples below 60 m', () => {
+  const route = resample([{ lat: 46.4, lon: 6.3 }, { lat: 46.4, lon: 6.31 }], 250);
+  const ring = [[46.399, 6.309], [46.399, 6.312], [46.401, 6.312], [46.401, 6.309]];
+  const result = analyzeRoute({ route, polygons: [{ tags: { landuse: 'meadow' }, ring }], groundElev: null, altitudes: null, ld: 5, constantAgl: 40 });
+  assert.ok(result.gaps.length > 0);
+  assert.ok(result.requiredLD > 5);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

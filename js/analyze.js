@@ -14,7 +14,6 @@ import { buildGrid, classifyGrid, distanceToLandable, cellOf, nearestLandable } 
 import { CLASS } from './classify.js';
 
 const MIN_AGL_FOR_ANALYSIS = 30; // m — below this we're effectively on the ground
-const MIN_AGL_FOR_REQUIRED_LD = 60; // m — avoid divide-by-noise at the edges
 
 export function analyzeRoute({ route, polygons, groundElev, altitudes, ld, constantAgl = null }) {
   // route: [{lat, lon, d}] already resampled; arrays aligned with route.
@@ -82,8 +81,8 @@ export function analyzeRoute({ route, polygons, groundElev, altitudes, ld, const
   let requiredLD = 0;
   let anyFinite = false;
   for (const s of samples) {
-    if (s.onGround || s.agl < MIN_AGL_FOR_REQUIRED_LD) continue;
-    if (!Number.isFinite(s.dToLand)) continue;
+    if (s.onGround) continue;
+    if (!Number.isFinite(s.dToLand)) { requiredLD = Infinity; break; }
     anyFinite = true;
     const need = s.dToLand / s.agl;
     if (need > requiredLD) requiredLD = need;
